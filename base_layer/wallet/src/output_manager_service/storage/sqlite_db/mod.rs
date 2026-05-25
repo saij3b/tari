@@ -53,7 +53,15 @@ use crate::{
         service::Balance,
         storage::{
             OutputStatus,
-            database::{DbKey, DbKeyValuePair, DbValue, OutputBackendQuery, OutputManagerBackend, WriteOperation},
+            database::{
+                DbKey,
+                DbKeyValuePair,
+                DbValue,
+                MigrationBatchResult,
+                OutputBackendQuery,
+                OutputManagerBackend,
+                WriteOperation,
+            },
             models::{DbWalletOutput, KnownOneSidedPaymentScript},
         },
     },
@@ -1461,6 +1469,77 @@ impl OutputManagerBackend for OutputManagerSqliteDatabase {
                     .ok()
             })
             .collect())
+    }
+
+    fn migrate_legacy_keys_batch<KM: LegacyTransactionKeyManagerInterface>(
+        &self,
+        key_manager: &KM,
+        batch_size: usize,
+        after_id: i32,
+    ) -> Result<MigrationBatchResult, OutputManagerStorageError> {
+        let mut conn = self.database_connection.get_pooled_connection()?;
+        let rows: Vec<(i32, String, String)> = outputs::table
+            .filter(outputs::id.gt(after_id))
+            .order(outputs::id.asc())
+            .limit(batch_size as i64)
+            .select((outputs::id, outputs::spending_key, outputs::script_private_key))
+            .load(&mut conn)?;
+
+        if rows.is_empty() {
+            return Ok(MigrationBatchResult { last_id: None, migrated: 0 });
+        }
+
+        let fetched = rows.len();
+        let mut migrated = 0usize;
+        let mut max_id = after_id;
+        for (id, spending_key, script_private_key) in rows {
+            max_id = id;
+            let new_spending = convert_if_legacy_key_id(&spending_key, key_manager);
+            let new_script = convert_if_legacy_key_id(&script_private_key, key_manager);
+            if new_spending.is_some() || new_script.is_some() {
+                let spending_to_set = new_spending.unwrap_or(spending_key);
+                let script_to_set = new_script.unwrap_or(script_private_key);
+                diesel::update(outputs::table.filter(outputs::id.eq(id)))
+                    .set((
+                        outputs::spending_key.eq(spending_to_set),
+                        outputs::script_private_key.eq(script_to_set),
+                    ))
+                    .execute(&mut conn)?;
+                migrated += 1;
+            }
+        }
+
+        let last_id = if fetched < batch_size { None } else { Some(max_id) };
+        Ok(MigrationBatchResult { last_id, migrated })
+    }
+}
+
+/// If `value` is a legacy-format key id string, convert it to the current `TariKeyId` string and return the new value.
+/// Returns `None` when the value already parses as a current `TariKeyId` (nothing to do), or when the value cannot be
+/// parsed as either format (left untouched, error logged).
+fn convert_if_legacy_key_id<KM: LegacyTransactionKeyManagerInterface>(value: &str, key_manager: &KM) -> Option<String> {
+    if TariKeyId::from_str(value).is_ok() {
+        return None;
+    }
+    let legacy = match LegacyTariKeyId::from_str(value) {
+        Ok(l) => l,
+        Err(e) => {
+            warn!(
+                target: LOG_TARGET,
+                "Key id '{value}' is neither a current nor a legacy TariKeyId; leaving unchanged ({e})"
+            );
+            return None;
+        },
+    };
+    match key_manager.convert_legacy_tari_key_id_to_current(&legacy) {
+        Ok(current) => Some(current.to_string()),
+        Err(e) => {
+            warn!(
+                target: LOG_TARGET,
+                "Failed to convert legacy key id '{value}' to current format; leaving unchanged ({e})"
+            );
+            None
+        },
     }
 }
 

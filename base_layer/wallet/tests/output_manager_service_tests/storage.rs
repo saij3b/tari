@@ -21,8 +21,9 @@
 // USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #![allow(clippy::indexing_slicing)]
-use std::convert::TryFrom;
+use std::{convert::TryFrom, str::FromStr};
 
+use diesel::sql_query;
 use minotari_wallet::output_manager_service::{
     RangeLimit,
     UtxoSelectionCriteria,
@@ -33,9 +34,11 @@ use minotari_wallet::output_manager_service::{
         OutputStatus,
         database::{OutputManagerBackend, OutputManagerDatabase},
         models::DbWalletOutput,
-        sqlite_db::{OutputManagerSqliteDatabase, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
+        sqlite_db::{OutputManagerSqliteDatabase, OutputSql, ReceivedOutputInfoForBatch, SpentOutputInfoForBatch},
     },
 };
+use tari_common_sqlite::sqlite_connection_pool::PooledDbConnection;
+use tari_transaction_components::key_manager::TariKeyId;
 use rand::Rng;
 use tari_common_types::{
     transaction::TxId,
@@ -44,6 +47,7 @@ use tari_common_types::{
 use tari_crypto::keys::SecretKey;
 use tari_transaction_components::{MicroMinotari, transaction_components::OutputFeatures};
 use tari_transaction_key_manager::legacy_key_manager::{
+    LegacyTariKeyId,
     LegacyTransactionKeyManagerInterface,
     create_new_random_key_manager,
 };
@@ -988,4 +992,104 @@ pub async fn test_mark_as_unmined() {
         }
     }
     assert_eq!(batch_invalid_count, batch_count);
+}
+
+/// Regression test for bounty #7829: the output table legacy key migration must rewrite legacy `TariKeyId` strings to
+/// the current format, in batches, without losing any rows or breaking subsequent reads.
+#[tokio::test]
+pub async fn test_migrate_legacy_keys_in_outputs_table() {
+    use diesel::prelude::*;
+
+    let (connection, _tempdir) = get_temp_sqlite_database_connection();
+    let backend = OutputManagerSqliteDatabase::new(connection.clone());
+    let db = OutputManagerDatabase::new(backend.clone());
+    let key_manager = create_new_random_key_manager().await.unwrap();
+
+    // Seed the outputs table with a handful of real wallet outputs (these are written with current `TariKeyId` strings).
+    let mut unspent = Vec::new();
+    let mut outputs = Vec::new();
+    for _ in 0..5 {
+        let uo = make_input(
+            &mut rand::rng(),
+            MicroMinotari::from(100 + rand::rng().next_u64() % 1000),
+            &OutputFeatures::default(),
+            key_manager.key_manager(),
+        );
+        let kmo = DbWalletOutput::from_wallet_output(uo, None, OutputSource::Standard, None, None);
+        db.add_unspent_output(kmo.clone(), &key_manager).unwrap();
+        unspent.push((kmo.hash, true));
+        outputs.push(kmo);
+    }
+    db.mark_outputs_as_unspent(unspent).unwrap();
+
+    // Re-encode each row's `spending_key` / `script_private_key` as the legacy round-trip of its current `TariKeyId`,
+    // simulating a wallet whose outputs were written by an older version. Pick the `LegacyTariKeyId::Managed` variant
+    // (which has no current counterpart and therefore demonstrably differs as a string) by using the spend/view-key
+    // legacy encoding the key manager rewrites to today.
+    let mut conn = connection.get_pooled_connection().unwrap();
+    let row_ids: Vec<i32> = {
+        use minotari_wallet::schema::outputs::dsl as o;
+        o::outputs.select(o::id).order(o::id.asc()).load::<i32>(&mut conn).unwrap()
+    };
+    assert_eq!(row_ids.len(), 5);
+    let legacy_spending = LegacyTariKeyId::Managed {
+        branch: "spend_key".to_string(),
+        index: 0,
+    }
+    .to_string();
+    let legacy_script = LegacyTariKeyId::Managed {
+        branch: "view_key".to_string(),
+        index: 0,
+    }
+    .to_string();
+    // Sanity-check that these strings are NOT valid current `TariKeyId`s — that's what makes them "legacy".
+    assert!(TariKeyId::from_str(&legacy_spending).is_err());
+    assert!(TariKeyId::from_str(&legacy_script).is_err());
+
+    for id in &row_ids {
+        sql_query("UPDATE outputs SET spending_key = ?, script_private_key = ? WHERE id = ?")
+            .bind::<diesel::sql_types::Text, _>(&legacy_spending)
+            .bind::<diesel::sql_types::Text, _>(&legacy_script)
+            .bind::<diesel::sql_types::Integer, _>(*id)
+            .execute(&mut conn)
+            .unwrap();
+    }
+
+    // Run the migration in batches of 2 to exercise the paging logic.
+    let mut after_id: i32 = 0;
+    let mut total_migrated = 0usize;
+    let mut iterations = 0;
+    loop {
+        let batch = backend
+            .migrate_legacy_keys_batch(&key_manager, 2, after_id)
+            .unwrap();
+        total_migrated += batch.migrated;
+        iterations += 1;
+        match batch.last_id {
+            Some(id) => after_id = id,
+            None => break,
+        }
+        assert!(iterations < 20, "migration ran too many iterations, likely a paging bug");
+    }
+    assert_eq!(total_migrated, 5, "all 5 legacy rows must be converted");
+
+    // Every row's `spending_key` / `script_private_key` must now parse as a current `TariKeyId`.
+    let rows: Vec<OutputSql> = sql_query("SELECT * FROM outputs ORDER BY id ASC").load(&mut conn).unwrap();
+    assert_eq!(rows.len(), 5);
+    for row in &rows {
+        assert_eq!(row.spending_key, TariKeyId::SpendKey.to_string());
+        assert_eq!(row.script_private_key, TariKeyId::ViewKey.to_string());
+        assert!(TariKeyId::from_str(&row.spending_key).is_ok());
+        assert!(TariKeyId::from_str(&row.script_private_key).is_ok());
+    }
+
+    // A second pass should be a no-op now that everything is in the current format.
+    let second_pass = backend.migrate_legacy_keys_batch(&key_manager, 100, 0).unwrap();
+    assert_eq!(second_pass.migrated, 0);
+
+    // And the wallet must remain functional: balance / row listings still succeed against the migrated rows.
+    let balance = db.get_balance(None).unwrap();
+    assert!(balance.available_balance + balance.pending_incoming_balance > MicroMinotari::from(0));
+    let unspent_rows = db.fetch_sorted_unspent_outputs(&key_manager).unwrap();
+    assert_eq!(unspent_rows.len(), 5);
 }

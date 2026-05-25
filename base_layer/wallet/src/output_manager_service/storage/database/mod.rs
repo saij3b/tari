@@ -27,7 +27,7 @@ use std::{
     sync::Arc,
 };
 
-pub use backend::OutputManagerBackend;
+pub use backend::{MigrationBatchResult, OutputManagerBackend};
 use log::*;
 use tari_common_types::{
     transaction::TxId,
@@ -578,6 +578,15 @@ where T: OutputManagerBackend + 'static
         key_manager: &KM,
     ) -> Result<Vec<DbWalletOutput>, OutputManagerStorageError> {
         self.db.fetch_outputs_by_query(q, key_manager)
+    }
+
+    pub fn migrate_legacy_keys_batch<KM: LegacyTransactionKeyManagerInterface>(
+        &self,
+        key_manager: &KM,
+        batch_size: usize,
+        after_id: i32,
+    ) -> Result<MigrationBatchResult, OutputManagerStorageError> {
+        self.db.migrate_legacy_keys_batch(key_manager, batch_size, after_id)
     }
 }
 

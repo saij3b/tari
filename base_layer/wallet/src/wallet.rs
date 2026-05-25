@@ -258,6 +258,11 @@ where
             warn!("failed to store network and version: {e:#?}");
         }
 
+        // Kick off a background migration that rewrites any legacy key id strings in the outputs table to the current
+        // `TariKeyId` format. This runs in fixed-size batches off the startup path so it never blocks wallet boot, and
+        // is required so wallet imports from older wallets (see minotari-cli #119) succeed.
+        spawn_output_table_legacy_key_migration(output_manager_database.clone(), key_manager_handle.clone());
+
         Ok(Self {
             network: config.network.into(),
             output_manager_service: output_manager_handle,
@@ -705,4 +710,61 @@ async fn persist_one_sided_payment_script_for_node_identity<KM: LegacyTransactio
 
     output_manager_service.add_known_script(known_script).await?;
     Ok(())
+}
+
+/// Batch size used when walking the outputs table during the legacy key id migration. Sized to keep each batch's worth
+/// of work short so the migration plays nicely with other database operations.
+const LEGACY_KEY_MIGRATION_BATCH_SIZE: usize = 100;
+
+/// Spawn an async background task that migrates legacy `TariKeyId` strings in the outputs table to the current format.
+/// The task runs in fixed-size batches and yields between batches so it never blocks wallet startup or other database
+/// access.
+fn spawn_output_table_legacy_key_migration<V, KM>(output_manager_database: OutputManagerDatabase<V>, key_manager: KM)
+where
+    V: OutputManagerBackend + 'static,
+    KM: LegacyTransactionKeyManagerInterface,
+{
+    tokio::spawn(async move {
+        let mut after_id: i32 = 0;
+        let mut total_migrated: usize = 0;
+        loop {
+            let db = output_manager_database.clone();
+            let km = key_manager.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                db.migrate_legacy_keys_batch(&km, LEGACY_KEY_MIGRATION_BATCH_SIZE, after_id)
+            })
+            .await;
+            match result {
+                Ok(Ok(batch)) => {
+                    total_migrated += batch.migrated;
+                    match batch.last_id {
+                        Some(id) => {
+                            after_id = id;
+                            // Yield so we don't monopolise the runtime between batches.
+                            tokio::task::yield_now().await;
+                        },
+                        None => {
+                            if total_migrated > 0 {
+                                info!(
+                                    target: LOG_TARGET,
+                                    "Output table legacy key migration complete: {total_migrated} row(s) converted"
+                                );
+                            } else {
+                                debug!(target: LOG_TARGET, "Output table legacy key migration found nothing to convert");
+                            }
+                            break;
+                        },
+                    }
+                },
+                Ok(Err(e)) => {
+                    warn!(target: LOG_TARGET, "Output table legacy key migration failed: {e}");
+                    break;
+                },
+                Err(e) => {
+                    warn!(target: LOG_TARGET, "Output table legacy key migration task panicked: {e}");
+                    break;
+                },
+            }
+        }
+    });
 }

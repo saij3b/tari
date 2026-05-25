@@ -196,4 +196,22 @@ pub trait OutputManagerBackend: Send + Sync + Clone {
         q: OutputBackendQuery,
         key_manager: &KM,
     ) -> Result<Vec<DbWalletOutput>, OutputManagerStorageError>;
+    /// Convert a batch of legacy key id strings in the outputs table to the current `TariKeyId` format. Processes up to
+    /// `batch_size` rows with `id > after_id` in ascending id order. Returns `Some(last_id)` for the caller to continue
+    /// from in the next batch, or `None` once there is nothing left to migrate.
+    fn migrate_legacy_keys_batch<KM: LegacyTransactionKeyManagerInterface>(
+        &self,
+        key_manager: &KM,
+        batch_size: usize,
+        after_id: i32,
+    ) -> Result<MigrationBatchResult, OutputManagerStorageError>;
+}
+
+/// Result of a single migration batch run by [`OutputManagerBackend::migrate_legacy_keys_batch`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MigrationBatchResult {
+    /// `Some(id)` if there may be more rows after this id, `None` when the migration is complete.
+    pub last_id: Option<i32>,
+    /// Number of rows updated in this batch.
+    pub migrated: usize,
 }
