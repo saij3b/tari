@@ -152,8 +152,17 @@ impl PeerManager {
         self.peer_storage_sql.all(features)
     }
 
+    /// Returns the supported transport protocols in preference order (most-preferred first). The
+    /// same list is used to filter peer addresses and to sort them when picking which address to
+    /// dial.
+    pub fn transport_protocols(&self) -> &[TransportProtocol] {
+        &self.transport_protocols
+    }
+
     /// Get available dial candidates that are communication nodes, not banned, not deleted, reachable
-    /// optionally not failed, optionally at random, and not in the excluded node IDs list
+    /// optionally not failed, optionally at random, and not in the excluded node IDs list. The
+    /// returned peers have their addresses sorted by the configured transport-protocol preference,
+    /// so the first address tried for each peer matches the preferred protocol.
     pub async fn get_available_dial_candidates(
         &self,
         exclude_node_ids: &[NodeId],
@@ -161,13 +170,17 @@ impl PeerManager {
         exclude_failed: bool,
         randomize: bool,
     ) -> Result<Vec<Peer>, PeerManagerError> {
-        self.peer_storage_sql.get_available_dial_candidates(
+        let mut peers = self.peer_storage_sql.get_available_dial_candidates(
             exclude_node_ids,
             limit,
             &self.transport_protocols,
             exclude_failed,
             randomize,
-        )
+        )?;
+        for peer in &mut peers {
+            peer.addresses.sort_by_protocol_preference(&self.transport_protocols);
+        }
+        Ok(peers)
     }
 
     /// Return "good" peers for syncing
@@ -247,6 +260,9 @@ impl PeerManager {
                 false,
             )?;
             peers.append(&mut additional);
+        }
+        for peer in &mut peers {
+            peer.addresses.sort_by_protocol_preference(&self.transport_protocols);
         }
         Ok(peers)
     }

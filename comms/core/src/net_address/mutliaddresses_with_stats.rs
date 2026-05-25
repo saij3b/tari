@@ -13,7 +13,10 @@ use log::trace;
 use multiaddr::Multiaddr;
 use serde::{Deserialize, Serialize};
 
-use crate::net_address::{MultiaddrWithStats, multiaddr_with_stats::PeerAddressSource};
+use crate::{
+    net_address::{MultiaddrWithStats, multiaddr_with_stats::PeerAddressSource},
+    types::TransportProtocol,
+};
 
 const LOG_TARGET: &str = "comms::net_address::multiaddresses_with_stats";
 
@@ -297,6 +300,23 @@ impl MultiaddressesWithStats {
 
     pub fn addresses(&self) -> &[MultiaddrWithStats] {
         &self.addresses
+    }
+
+    /// Stable-sort the addresses by transport-protocol preference. Addresses whose protocol
+    /// appears earlier in `preference` come first; addresses whose protocol does not appear in
+    /// `preference` go last. Relative order is preserved within each group so the existing
+    /// quality-score / source ordering is kept as a tiebreaker.
+    pub fn sort_by_protocol_preference(&mut self, preference: &[TransportProtocol]) {
+        if preference.is_empty() {
+            return;
+        }
+        self.addresses.sort_by_key(|a| {
+            let protocol: TransportProtocol = a.address().into();
+            preference
+                .iter()
+                .position(|p| *p == protocol)
+                .unwrap_or(usize::MAX)
+        });
     }
 
     /// Sort the addresses with the greatest quality score first. In case of a tie, advertised
@@ -727,5 +747,57 @@ mod test {
         // Advertised (addr2) should come before config (addr1)
         assert_eq!(addresses.addresses()[0].address(), &addr_2);
         assert_eq!(addresses.addresses()[1].address(), &addr_1);
+    }
+
+    fn mixed_protocol_addresses() -> MultiaddressesWithStats {
+        let ip4: Multiaddr = "/ip4/123.0.0.1/tcp/8000".parse().unwrap();
+        let ip6: Multiaddr = "/ip6/::1/tcp/8001".parse().unwrap();
+        let onion: Multiaddr =
+            "/onion3/abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrstuvwx:1234"
+                .parse()
+                .unwrap();
+        MultiaddressesWithStats::from_addresses_with_source(
+            vec![ip4, ip6, onion],
+            &PeerAddressSource::Config,
+        )
+    }
+
+    fn first_protocol(addrs: &MultiaddressesWithStats) -> TransportProtocol {
+        addrs.addresses()[0].address().into()
+    }
+
+    #[test]
+    fn sort_by_protocol_preference_for_peer_transport_modes() {
+        use crate::peer_manager::PeerTransportType;
+
+        // Tor mode: only onion is preferred; ip addresses fall to the back.
+        let mut addrs = mixed_protocol_addresses();
+        addrs.sort_by_protocol_preference(&PeerTransportType::Tor.supported_protocols());
+        assert_eq!(first_protocol(&addrs), TransportProtocol::Onion);
+
+        // Tcp mode: only ip is preferred; onion falls to the back.
+        let mut addrs = mixed_protocol_addresses();
+        addrs.sort_by_protocol_preference(&PeerTransportType::Tcp.supported_protocols());
+        assert!(matches!(
+            first_protocol(&addrs),
+            TransportProtocol::Ipv4 | TransportProtocol::Ipv6
+        ));
+        let last: TransportProtocol = addrs.addresses().last().unwrap().address().into();
+        assert_eq!(last, TransportProtocol::Onion);
+
+        // TorTcp mode: onion preferred, ip after.
+        let mut addrs = mixed_protocol_addresses();
+        addrs.sort_by_protocol_preference(&PeerTransportType::TorTcp.supported_protocols());
+        assert_eq!(first_protocol(&addrs), TransportProtocol::Onion);
+
+        // TcpTor mode: ip preferred, onion after.
+        let mut addrs = mixed_protocol_addresses();
+        addrs.sort_by_protocol_preference(&PeerTransportType::TcpTor.supported_protocols());
+        assert!(matches!(
+            first_protocol(&addrs),
+            TransportProtocol::Ipv4 | TransportProtocol::Ipv6
+        ));
+        let last: TransportProtocol = addrs.addresses().last().unwrap().address().into();
+        assert_eq!(last, TransportProtocol::Onion);
     }
 }

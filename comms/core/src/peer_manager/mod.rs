@@ -105,6 +105,9 @@ pub use manager::{
 mod peer_storage_sql;
 pub use peer_storage_sql::{PeerStorageSql as PeerStorage, STALE_PEER_THRESHOLD_DURATION};
 
+mod peer_transport_type;
+pub use peer_transport_type::PeerTransportType;
+
 mod peer_identity_claim;
 pub use peer_identity_claim::PeerIdentityClaim;
 

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tari_common::configuration::MultiaddrList;
 use tari_comms::{
     multiaddr::Multiaddr,
+    peer_manager::PeerTransportType,
     socks,
     tor::{self, TorIdentity},
     transports::{SocksConfig, predicate::FalsePredicate},
@@ -39,6 +40,11 @@ use crate::{SocksAuthentication, TorControlAuthentication, initialization::Comms
 pub struct TransportConfig {
     #[serde(rename = "type")]
     pub transport_type: TransportType,
+    /// Controls which transport protocols are eligible when picking peers and dial addresses, and
+    /// in what order of preference. Scoped to peer selection only - does not affect the active
+    /// connection transport configured in `transport_type`. Defaults to `TcpTor`.
+    #[serde(default)]
+    pub peer_transport: PeerTransportType,
     pub tcp: TcpTransportConfig,
     pub tor: TorTransportConfig,
     pub socks: Socks5TransportConfig,

@@ -112,6 +112,9 @@ pub struct TariWorld {
     /// Named benchmark timers, keyed by a label set in the feature file.
     /// Used by "I start benchmark timer {word}" / "I stop benchmark timer {word} and log elapsed time" steps.
     pub benchmark_timers: IndexMap<String, Instant>,
+    /// Scratch state for transport-type peer-selection scenarios. Holds the peer transport mode
+    /// last set via "Given peer transport mode is X" so subsequent steps can assert against it.
+    pub peer_transport_mode: Option<tari_comms::peer_manager::PeerTransportType>,
 }
 
 impl Debug for TariWorld {
@@ -187,6 +190,7 @@ impl TariWorld {
             consensus_manager: BaseNodeConsensusManager::builder(Network::LocalNet).build().unwrap(),
             assigned_ports: Default::default(),
             benchmark_timers: Default::default(),
+            peer_transport_mode: None,
         }
     }
 
